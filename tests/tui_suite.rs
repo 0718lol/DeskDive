@@ -338,11 +338,11 @@ fn terminal_matrix() {
             }
         }
     }
-    assert_eq!(counts, [96; 3]);
-    assert_eq!(breakpoints, [64; 3]);
+    assert_eq!(counts, [108; 3]);
+    assert_eq!(breakpoints, [72; 3]);
     assert_eq!(
         counts.iter().sum::<usize>() + breakpoints.iter().sum::<usize>(),
-        480
+        540
     );
 }
 
@@ -408,7 +408,7 @@ fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in
     };
     assert_eq!(
         Locale::ALL.map(Locale::tag),
-        ["en", "zh-CN", "ja", "ko", "es", "pt-BR", "ru", "de"]
+        ["en", "zh-CN", "ja", "ko", "es", "pt-BR", "ru", "de", "tr"]
     );
     let (_dir, _path, mut app) = fixture("");
     for locale in Locale::ALL {
@@ -1164,7 +1164,7 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
         w.locale = Locale::En;
         if preset == Preset::Skip {
             w.handle(End);
-            assert_eq!(w.locale, Locale::De);
+            assert_eq!(w.locale, Locale::Tr);
         }
         w.presets = vec![preset.clone()];
         w.handle(Enter);
@@ -1408,6 +1408,45 @@ fn whitespace_paste_preserves_browsed_timeout_and_spaces_in_open_drafts() {
             .as_deref(),
         Some("first   　last")
     );
+}
+
+#[test]
+fn switching_a_gemini_live_provider_keeps_its_voice_only_while_the_protocol_supports_it() {
+    let edit = |fields: &str, change: &dyn Fn(&mut Console)| {
+        let (_dir, path, mut app) = fixture(&format!(
+            "brain='studio'\n[providers.studio]\nmodel='abc'\nvoice='Kore'\n{fields}\n"
+        ));
+        keys(&mut app, &[Char('2'), Char('e'), Down]);
+        change(&mut app);
+        keys(&mut app, &[End, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved), "{}", draw(&app, 60, 24));
+        AppConfig::from_file(&path).unwrap().providers["studio"].clone()
+    };
+
+    let saved = edit("kind='gemini-live'", &|app| {
+        keys(app, &[Enter, Down, Enter]);
+        let form = draw(app, 120, 32);
+        assert!(form.contains("https://generativelanguage"), "{form}");
+    });
+    assert_eq!((saved.kind.as_str(), saved.voice), ("gemini-http", None));
+
+    let saved = edit("kind='gemini-live'", &|app| {
+        keys(app, &[Enter, Down, Enter]);
+        let form = draw(app, 120, 32);
+        assert!(form.contains("https://generativelanguage"), "{form}");
+        keys(app, &[Enter, Up, Enter]);
+    });
+    assert_eq!(saved.kind, "gemini-live");
+    assert_eq!(saved.voice.as_deref(), Some("Kore"));
+
+    let saved = edit("kind='gemini'\nendpoint='wss://example.com'", &|app| {
+        keys(app, &[Down, Enter]);
+        erase(app);
+        type_text(app, "https://example.com");
+        keys(app, &[Enter]);
+    });
+    assert_eq!(saved.endpoint.as_deref(), Some("https://example.com"));
+    assert_eq!(saved.voice, None);
 }
 
 #[test]

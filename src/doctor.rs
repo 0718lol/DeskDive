@@ -135,7 +135,10 @@ impl Report {
     }
 
     fn print(&self, json: bool, locale: Locale) -> io::Result<()> {
-        let mut out = io::stdout().lock();
+        self.write(io::stdout().lock(), json, locale)
+    }
+
+    fn write(&self, mut out: impl Write, json: bool, locale: Locale) -> io::Result<()> {
         if json {
             let mut next = Vec::new();
             for fix in self.0.iter().filter_map(|c| c.fix.as_deref()) {
@@ -181,15 +184,97 @@ impl Report {
     }
 }
 
-async fn executable(command: &mut Command) -> bool {
+// Consent and working backend capabilities are independent. For example,
+// a portal may still need a session-specific selection after this check.
+fn consent_checks(report: &mut Report, grants: Option<[Option<bool>; 5]>) {
+    let categories = [
+        (
+            "capture",
+            "Screen Recording",
+            "display server or portal session",
+        ),
+        (
+            "accessibility",
+            "Accessibility",
+            "session accessibility bus",
+        ),
+        (
+            "event input control",
+            "Accessibility",
+            "display server or portal session",
+        ),
+        (
+            "input monitoring",
+            "Input Monitoring",
+            "display server or input device permissions",
+        ),
+        (
+            "microphone",
+            "Microphone",
+            "audio server or device permissions",
+        ),
+    ];
+    for (index, (category, setting, scope)) in categories.into_iter().enumerate() {
+        let name = format!("OS consent ({category})");
+        if let Some(grants) = grants {
+            let granted = grants[index];
+            let detail = match granted {
+                Some(true) => "granted",
+                Some(false) => "not granted",
+                None => "unknown (permission not determined)",
+            };
+            report.check(
+                name,
+                granted == Some(true),
+                detail,
+                format!("Check {setting} for the host app in System Settings > Privacy & Security"),
+            );
+        } else if cfg!(windows) && category == "microphone" {
+            report.check(
+                name,
+                false,
+                "unknown (microphone access was not requested)",
+                "Check microphone access for desktop apps in Windows privacy settings",
+            );
+        } else {
+            let scope = if cfg!(windows) {
+                "access depends on the desktop and target process"
+            } else {
+                scope
+            };
+            report.check(
+                name,
+                true,
+                CheckText::translated(
+                    format!("Not applicable ({scope})"),
+                    DoctorDetailNotApplicable,
+                )
+                .with_context(scope),
+                "",
+            );
+        }
+    }
+}
+
+async fn exit_code(command: &mut Command) -> Option<i32> {
     let probe = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
-    matches!(timeout(Duration::from_secs(3), probe).await, Ok(Ok(status)) if status.success())
+    timeout(Duration::from_secs(3), probe)
+        .await
+        .ok()?
+        .ok()?
+        .code()
 }
+
+async fn executable(command: &mut Command) -> bool {
+    exit_code(command).await == Some(0)
+}
+
+const PYTHON_VERSION_MISMATCH: i32 = 42;
 
 fn worker_python(directory: &str, windows: bool) -> PathBuf {
     // Installed binaries must never probe paths on the build machine.
@@ -211,14 +296,22 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
     let python = worker_python(&directory, cfg!(windows));
     // Do not import CUDA or load weights in the diagnostic process.
     let check = format!(
-        "import sys, importlib.util as u; sys.exit(0 if sys.version_info[:2] == (3,{minor}) and all(u.find_spec(m) for m in '{modules}'.split()) else 1)"
+        "import sys, importlib.util as u\n\
+         if sys.version_info[:2] != (3,{minor}): sys.exit({PYTHON_VERSION_MISMATCH})\n\
+         sys.exit(0 if all(u.find_spec(m) for m in '{modules}'.split()) else 1)"
     );
-    let ok = executable(Command::new(&python).args(["-I", "-c", &check])).await;
+    let code = exit_code(Command::new(&python).args(["-I", "-c", &check])).await;
+    worker_result(report, name, minor, &python, code);
+}
+
+fn worker_result(report: &mut Report, name: &str, minor: u8, python: &Path, code: Option<i32>) {
+    let directory = format!("engine/{name}/.venv");
+    let mismatch = code == Some(PYTHON_VERSION_MISMATCH);
     let install = format!(
         "{} -m pip install -r engine/{name}/requirements.txt",
         python.display()
     );
-    let fix = if python.exists() {
+    let fix = if !mismatch && python.exists() {
         install
     } else if cfg!(windows) {
         // Let cmd handle && even when pasted into Windows PowerShell 5.1.
@@ -226,11 +319,23 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
     } else {
         format!("python3.{minor} -m venv {directory} && {install}")
     };
+    let mut detail = format!("(optional Python 3.{minor} worker)");
+    let fix = if mismatch {
+        detail.push_str(" Python version mismatch");
+        format!("Move {directory} aside, then run {fix}")
+    } else {
+        fix
+    };
+    let ok = code == Some(0);
+    let context = if mismatch {
+        format!("Python != 3.{minor}")
+    } else {
+        format!("Python 3.{minor}")
+    };
     report.check(
         directory,
         ok,
-        CheckText::availability(format!("(optional Python 3.{minor} worker)"), ok)
-            .with_context(format!("Python 3.{minor}")),
+        CheckText::availability(detail, ok).with_context(context),
         fix,
     );
 }
@@ -778,6 +883,12 @@ async fn display(
         },
         DISPLAY_FIX,
     );
+    // A failed screen preflight must not fall through to a window-list or
+    // image request, even when other grants are already in place.
+    if cfg!(target_os = "macos") && !caps.capture {
+        input_checks(report, caps, monitoring, false, xwayland);
+        return Err("Screen capture unavailable".into());
+    }
     let observation = desktop.observe(request.clone()).await;
     input_checks(report, caps, monitoring, observation.is_ok(), xwayland);
     let obs = observation?;
@@ -1047,6 +1158,12 @@ pub(crate) async fn models(
 fn desktop_error_fix(message: &str) -> &'static str {
     if message.contains("GNOME XWayland") || message.contains("--session wayland") {
         WAYLAND_FIX
+    } else if message.contains("Protected input field") {
+        "Move focus out of any password or protected input field and retry"
+    } else if message.contains("Protected content window") {
+        "Move or minimize capture-protected windows on the selected display and retry"
+    } else if message.contains("Unverified DeskDive HUD") {
+        "Stop any stale DeskDive process (`deskdive daemon stop`) and retry"
     } else {
         DISPLAY_FIX
     }
@@ -1107,6 +1224,11 @@ pub async fn run_with_options(
     config.validate()?;
     let locale = hud.locale;
     let mut report = Report::default();
+    #[cfg(target_os = "macos")]
+    let grants = Some(deskdive::desktop::MacDesktop::consent_status());
+    #[cfg(not(target_os = "macos"))]
+    let grants = None;
+    consent_checks(&mut report, grants);
     #[cfg(windows)]
     windows_sandbox(&mut report, is_app_container());
     let request = CaptureRequest {
@@ -1261,6 +1383,53 @@ mod tests {
     use super::{DISPLAY_FIX, Path, Url, desktop_error_fix, local, worker_python};
 
     #[test]
+    fn all_five_consent_checks_survive_missing_grants_in_both_formats() {
+        use super::{Locale, Report, consent_checks};
+        let names = [
+            "OS consent (capture)",
+            "OS consent (accessibility)",
+            "OS consent (event input control)",
+            "OS consent (input monitoring)",
+            "OS consent (microphone)",
+        ];
+        for grants in [
+            None,
+            Some([Some(false); 5]),
+            Some([Some(true), Some(false), Some(true), Some(false), None]),
+        ] {
+            let mut report = Report::default();
+            consent_checks(&mut report, grants);
+            let mut human = Vec::new();
+            let mut json = Vec::new();
+            report.write(&mut human, false, Locale::En).unwrap();
+            report.write(&mut json, true, Locale::En).unwrap();
+            let human = String::from_utf8(human).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let checks = report["checks"].as_array().unwrap();
+            assert_eq!(checks.len(), 5);
+            for (i, name) in names.into_iter().enumerate() {
+                let check = &checks[i];
+                assert_eq!(check["name"], name);
+                assert_eq!(check.as_object().unwrap().len(), 4);
+                let detail = check["detail"].as_str().unwrap();
+                assert!(human.contains(&format!("{name} {detail}")));
+                if let Some(grants) = grants {
+                    assert_eq!(check["ok"], grants[i] == Some(true));
+                    assert_eq!(check["fix"].is_null(), grants[i] == Some(true));
+                    match grants[i] {
+                        Some(true) => assert_eq!(detail, "granted"),
+                        Some(false) => assert_eq!(detail, "not granted"),
+                        None => assert!(detail.starts_with("unknown")),
+                    }
+                } else {
+                    assert!(detail.starts_with("Not applicable") || detail.starts_with("unknown"));
+                    assert_eq!(check["ok"], detail.starts_with("Not applicable"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn raw_injection_does_not_imply_supervised_actions() {
         use super::{Capabilities, Duration, I18nCatalog, Locale, Report, input_checks};
         use deskdive::desktop::{InterventionCapability, InterventionSource};
@@ -1353,6 +1522,34 @@ mod tests {
              engine/missing-worker/.venv/bin/python -m pip install -r engine/missing-worker/requirements.txt"
         };
         assert_eq!(fix, expected);
+    }
+
+    #[test]
+    fn wrong_worker_python_needs_a_fresh_environment_not_just_pip() {
+        let python = tempfile::NamedTempFile::new().unwrap();
+        let mut report = super::Report::default();
+        for code in [super::PYTHON_VERSION_MISMATCH, 1, 0] {
+            super::worker_result(&mut report, "vlx", 12, python.path(), Some(code));
+        }
+        let mismatch = &report.0[0];
+        assert!(!mismatch.ok && mismatch.detail.english.contains("version mismatch"));
+        let catalog = super::I18nCatalog::new(super::Locale::ZhCn);
+        assert!(mismatch.detail.render(catalog).contains("Python != 3.12"));
+        let fix = mismatch.fix.as_deref().unwrap();
+        assert!(fix.starts_with("Move engine/vlx/.venv aside, then run "));
+        assert!(fix.contains("3.12 -m venv engine/vlx/.venv && "));
+        assert!(fix.contains("-m pip install -r engine/vlx/requirements.txt"));
+        let packages = &report.0[1];
+        assert!(!packages.ok && !packages.detail.english.contains("version mismatch"));
+        assert!(packages.detail.render(catalog).contains("(Python 3.12)"));
+        assert_eq!(
+            packages.fix.as_ref().unwrap(),
+            &format!(
+                "{} -m pip install -r engine/vlx/requirements.txt",
+                python.path().display()
+            )
+        );
+        assert!(report.0[2].ok && report.0[2].fix.is_none());
     }
 
     #[test]
@@ -1588,5 +1785,25 @@ mod tests {
             assert!(!fix.contains("xvfb-run") && !fix.contains("-listen tcp"));
         }
         assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
+    }
+
+    #[test]
+    fn win32_coverage_errors_suggest_targeted_fixes() {
+        let focus = desktop_error_fix("Protected input field is focused");
+        assert!(focus.contains("password or protected input field"));
+        assert!(!focus.contains("--headless"));
+
+        let overlap = desktop_error_fix("Protected content window overlaps the selected display");
+        assert!(overlap.contains("capture-protected windows"));
+        assert!(!overlap.contains("--headless"));
+
+        let hud = desktop_error_fix("Unverified DeskDive HUD capture exclusion");
+        assert!(hud.contains("deskdive daemon stop"));
+        assert!(!hud.contains("--headless"));
+
+        assert_eq!(
+            desktop_error_fix("Desktop window enumeration failed"),
+            DISPLAY_FIX
+        );
     }
 }
